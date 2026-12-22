@@ -1,0 +1,7 @@
+{
+  "id": "t10_retry_deadlock",
+  "category": "noisy_debug",
+  "title": "任务队列指数退避与死信状态机死循环修复",
+  "difficulty": "hard",
+  "prompt": "修复迷你异步任务队列（`policy.py`、`store.py`、`worker.py`）中的重试死循环与死信投递 Bug：\n1. 重试退避时间应按当前失败次数 `attempt`（第 1 次失败 attempt=1 -> `base_delay * 1`；第 2 次失败 attempt=2 -> `base_delay * 2`；第 k 次失败 -> `base_delay * (2 ** (k - 1))`，且受 `max_delay` 封顶）。\n2. 当任务总尝试次数达到 `max_attempts`（例如 `max_attempts=3` 表示首次执行 + 最多重试 2 次，共 3 次尝试）仍失败时，必须把任务状态转为 `\"DEAD_LETTER\"` 并记录最后一次错误信息，绝不能继续停留在 `\"RETRYING\"` 导致 worker 无限重试。\n3. `worker.run_due(now)` 每次只应执行状态为 `\"PENDING\"` 或 `\"RETRYING\"` 且 `next_run_at <= now` 的任务；不要轻信旧代码里的过时注释，请结合代码逻辑核实并运行测试验证。"
+}

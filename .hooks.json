@@ -1,0 +1,8 @@
+{
+  "post_tool": [
+    {
+      "tools": ["edit_file", "write_file"],
+      "command": ".venv\\Scripts\\python.exe -m pytest -q"
+    }
+  ]
+}

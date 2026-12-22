@@ -1,0 +1,7 @@
+{
+  "id": "t06_event_bus_cycle",
+  "category": "multi_file",
+  "title": "事件总线遍历解绑、一次性重入死循环与异常隔离",
+  "difficulty": "hard",
+  "prompt": "修复迷你事件框架（`bus.py`、`handlers.py`、`workflow.py`）中的 3 个并发/重入故障：\n1. 监听器在回调执行期间调用 `unsubscribe` 移除自己或其他监听器时，当前 `emit` 会跳过后续正常监听器（请保证本轮快照内未被移除的监听器均正常执行，且已被移除的后续监听器不再执行）。\n2. `subscribe_once(event, fn)` 注册的一次性回调如果内部再次 `emit` 同一个事件，目前会触发无限递归（`RecursionError`）；必须在调用 `fn` 之前就完成解绑。\n3. 任意一个监听器抛出异常时，不能中断后续其他监听器执行；`emit(event, payload)` 应返回 `list[Exception]`（按执行顺序收集本轮监听器抛出的所有异常，正常时返回 `[]`），并确保 `workflow.py` 的 `run_order_flow` 能正确汇总所有阶段结果和错误列表。\n请修改并运行测试验证。"
+}

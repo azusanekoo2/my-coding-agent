@@ -1,0 +1,7 @@
+{
+  "id": "t09_noisy_log_root_cause",
+  "category": "noisy_debug",
+  "title": "2500 行噪声日志定位 BOM 与带逗号引号 CSV 故障",
+  "difficulty": "hard",
+  "prompt": "线上批处理任务 `B-20261201` 执行失败，完整运行日志保存在 `logs/server.log`（约 2500 行，含大量常规心跳和缓存告警噪声）。\n请你：\n1. 先从日志中精准定位导致 `B-20261201` 失败的真实 `CRITICAL` 根因；\n2. 修复 `transform.py`（以及必要的关联代码），彻底解决 UTF-8 BOM 表头污染和双引号内含逗号的 CSV 解析错位问题；\n3. 运行测试验证，确保原有正常 CSV 与带 BOM、带逗号引号字段的 CSV 都能被 `pipeline.py:summarize_csv` 正确汇总。"
+}

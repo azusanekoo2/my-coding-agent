@@ -1,0 +1,10 @@
+# 可选：构建自带 pytest 和 git 的常用 Python 沙箱镜像
+# 构建命令：docker build -f Dockerfile.sandbox -t myagent-sandbox .
+# 使用方式：export SANDBOX_IMAGE=myagent-sandbox && myagent --sandbox
+FROM python:3.12-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir pytest
+
+WORKDIR /workspace

@@ -1,0 +1,7 @@
+{
+  "id": "t02_cron_window",
+  "category": "single_bug",
+  "title": "跨午夜维护窗口与跨日星期归属判定",
+  "difficulty": "medium",
+  "prompt": "修复 `schedule.py` 中 `is_in_window(dt, start_hhmm, end_hhmm, weekdays=None)` 的逻辑缺陷：\n1. 窗口区间统一为左闭右开 `[start, end)`（例如 `09:00` 到 `17:00` 包含 `09:00:00`，不包含 `17:00:00`）。\n2. 当 `start_hhmm > end_hhmm` 时表示**跨午夜窗口**（如 `22:00` 到 `06:00`）。\n3. `weekdays` 是可选的星期集合（Python 约定：周一=0 ... 周日=6），表示**窗口开启当天**的星期：\n   - 例如 `start=\"22:00\", end=\"06:00\", weekdays={0}`（仅周一晚开启的夜班）：\n     - 周一 `23:30` -> True；\n     - 周二 `02:00` -> True（属于周一晚开启的夜班延续）；\n     - 周一 `02:00` -> False（这是周日晚班的延续，但周日不在 `{0}` 中）。\n4. 当 `start_hhmm == end_hhmm` 时表示全天 24 小时生效（若指定 `weekdays` 则仅在 `dt.weekday() in weekdays` 时为 True）。\n请修改并运行测试验证。"
+}

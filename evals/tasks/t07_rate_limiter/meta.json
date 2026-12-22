@@ -1,0 +1,7 @@
+{
+  "id": "t07_rate_limiter",
+  "category": "feature_regression",
+  "title": "升级精确滑动窗口限流器与多 Key 配额覆盖",
+  "difficulty": "medium",
+  "prompt": "改造 `limiter.py` 中的 `RateLimiter(limit, window_sec)`：\n1. 目前实现是固定时间片计数，存在窗口边界突发双倍流量漏洞（例如 window=10s, limit=2 时，在 t=9.9 请求 2 次、t=10.1 又放行 2 次，0.2 秒内放行了 4 次）。请改造为**精确滑动窗口**（只统计 `(now - window_sec, now]` 区间内的已放行请求，严格满足任意长度为 `window_sec` 的区间内最多放行 `limit` 次，被拒绝的请求不得计入配额）。\n2. 保持原有接口 `allow(key, now)` 与 `remaining(key, now)` 完全兼容。\n3. 新增两个方法：\n   - `set_override(key: str, limit: int, window_sec: float)`：为指定 `key` 单独覆盖限流配额（`limit <= 0` 或 `window_sec <= 0` 抛 `ValueError`）。\n   - `reset(key: str)`：清空指定 `key` 的历史请求记录（保留其 override 配置）。\n请修改并运行测试验证。"
+}

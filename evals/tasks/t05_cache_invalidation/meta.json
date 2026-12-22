@@ -1,0 +1,7 @@
+{
+  "id": "t05_cache_invalidation",
+  "category": "multi_file",
+  "title": "多租户缓存键冲突与写操作失效漏删",
+  "difficulty": "medium",
+  "prompt": "线上反馈多租户用户目录服务（`cache.py`、`repo.py`、`service.py`）存在两个严重数据异常：\n1. 不同租户调用 `list_users(tenant_id, role=...)` 或传入含下划线的字段值时，偶尔会读到其他租户或其他筛选条件的数据（缓存串台）。\n2. 调用 `create_user`、`update_user_role`、`delete_user` 之后，再调用 `list_users` 依然返回旧列表，甚至已删除的用户还在列表里；同时更新/删除操作不应该误清其他无关租户的缓存（保证多租户缓存隔离与命中效率）。\n请排查全部相关文件并修复，运行测试验证。"
+}

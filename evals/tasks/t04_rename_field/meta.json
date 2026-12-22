@@ -1,0 +1,7 @@
+{
+  "id": "t04_rename_field",
+  "category": "multi_file",
+  "title": "跨 4 文件字段重命名与旧数据向后兼容",
+  "difficulty": "medium",
+  "prompt": "将订单系统中 `Order` 的字段名 `discount` 统一升级为 `discount_rate`（范围 `0.0 <= discount_rate <= 1.0`，例如 0.15 表示减免 15%）：\n1. 修改 `models.py`、`pricing.py`、`exporter.py`、`storage.py` 等所有相关模块，统一使用 `discount_rate`，并在 `Order` 初始化时校验 `0.0 <= discount_rate <= 1.0`（越界抛 `ValueError`）。\n2. `exporter.py` 导出字典和 CSV 表头字段名改为 `discount_rate`。\n3. `storage.py` 写入 JSON 时使用 `discount_rate`，但加载历史 JSON 文件时必须**向后兼容旧格式**（如果某条记录只有旧字段 `discount` 而没有 `discount_rate`，自动映射为 `discount_rate` 加载，不能报错）。\n4. 更新公开测试并运行验证。"
+}

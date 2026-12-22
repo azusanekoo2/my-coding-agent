@@ -1,0 +1,7 @@
+{
+  "id": "t01_money_split",
+  "category": "single_bug",
+  "title": "财务分账浮点精度与最大余数法",
+  "difficulty": "easy",
+  "prompt": "修复 `ledger.py` 中 `split_bill(total_str, weights)` 的分账精度与边界问题：\n1. `total_str` 为字符串形式金额（精确到分，例如 \"100.00\"、\"0.01\"），严禁因二进制浮点精度导致分账总和偏差；返回值列表元素为 `Decimal`（保留两位小数），且所有份额之和必须严格等于 `Decimal(total_str)`。\n2. 当无法整除时，采用「最大余数法（Hamilton 方法）」将剩余分（0.01）逐一分配给精确份额小数部分最大的参与者；若小数部分并列，按原下标顺序靠前者优先。\n3. 校验输入：`total_str` 为负数、或 `weights` 为空、或包含负数权重、或权重之和为 0 时，抛出 `ValueError`。\n请修改代码并运行现有测试确认通过。"
+}

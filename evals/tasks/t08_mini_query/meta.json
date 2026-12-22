@@ -1,0 +1,7 @@
+{
+  "id": "t08_mini_query",
+  "category": "feature_regression",
+  "title": "内存表查询引擎新增 group_by 聚合与 having",
+  "difficulty": "hard",
+  "prompt": "为 `table.py` 中的内存表 `Table` 新增分组聚合能力，且不得破坏已有 `where` / `order_by` / `select` / `limit` 链式查询行为：\n1. `table.group_by(field: str)` 返回一个分组对象（如 `GroupedTable`），提供 `.aggregate(**metrics)` 方法并返回一个新的 `Table`（便于继续 `.order_by()` / `.limit()`）。\n2. `metrics` 的值支持以下聚合规格字符串：\n   - `\"count\"`：该分组总行数（包含 `None` 行）；\n   - `\"sum:<col>\"`：对该列非 `None` 数值求和（若全为 `None` 返回 `0`）；\n   - `\"avg:<col>\"`：对该列非 `None` 数值求平均（若全为 `None` 返回 `None`）；\n   - `\"min:<col>\"` / `\"max:<col>\"`：对该列非 `None` 值求最小/最大值（全 `None` 返回 `None`）。\n   输出表中每行包含分组键 `{field: group_val, ...metrics}`，分组顺序保持首次出现顺序；输入表为空时返回空 `Table`。\n3. `GroupedTable` 额外支持可选 `.having(predicate)`（在 `aggregate` 之后对聚合结果行过滤，或允许在 `Table` 上继续 `.where(...)`——请让 `GroupedTable.aggregate(...)` 返回标准 `Table`，并也给 `Table` 提供别名 `.having(predicate)` 等价于 `.where(predicate)`，这样 `table.group_by(\"dept\").aggregate(...).having(...).order_by(...)` 可顺畅链式调用）。\n请实现并运行测试验证。"
+}

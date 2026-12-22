@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "my-coding-agent"
+version = "0.1.0"
+description = "基于纯 OpenAI SDK 与 DeepSeek 的本地 CLI Coding Agent"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "openai>=1.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+myagent = "agent:main"
+
+[tool.setuptools]
+py-modules = [
+    "agent",
+    "tools",
+    "safety",
+    "sandbox",
+    "reviewer",
+    "hooks",
+    "context",
+    "session",
+    "skills",
+    "mcp_client",
+    "demo_mcp_server",
+    "tracer",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["evals/tasks", "evals/runs", ".practice"]
