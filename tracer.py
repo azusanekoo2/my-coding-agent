@@ -1,7 +1,7 @@
-"""结构化 Trace 轨迹记录与成本账单引擎（JSONL 黑匣子，零外部依赖）。"""
+"""结构化 Trace 轨迹记录与成本账单引擎（支持 DeepSeek V4 峰谷动态计费与路由事件）。"""
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
@@ -11,13 +11,28 @@ import uuid
 
 DEFAULT_TRACES_DIR = Path.home() / ".my_coding_agent" / "traces"
 
-# 人民币估算单价（元 / 百万 tokens）：(缓存未命中输入, 缓存命中输入, 输出)
-# 参考 DeepSeek 官方定价；未知模型回退默认价并在展示时标明“约”。
+# 北京时间时区（UTC+8）
+_CST_TZ = timezone(timedelta(hours=8))
+
+# V4 峰谷人民币定价（元 / 百万 tokens）：(未命中输入, 缓存命中输入, 输出)
+# 高峰时段：北京时间周一至周五 09:00-12:00、14:00-18:00；空闲时段统一半价。
+MODEL_PEAK_PRICING_CNY: dict[str, tuple[float, float, float]] = {
+    "deepseek-flash": (2.00, 0.04, 8.00),
+    "deepseek-v4-pro": (9.00, 0.30, 27.00),
+}
+MODEL_OFF_PEAK_PRICING_CNY: dict[str, tuple[float, float, float]] = {
+    "deepseek-flash": (1.00, 0.02, 4.00),
+    "deepseek-v4-pro": (4.50, 0.15, 13.50),
+}
+
+# 平价/兼容定价表（旧型号与外部可选模型参考价）
 MODEL_PRICING_CNY: dict[str, tuple[float, float, float]] = {
     "deepseek-chat": (2.0, 0.2, 3.0),
     "deepseek-reasoner": (2.0, 0.2, 3.0),
+    "gemini-2.5-flash": (2.2, 0.55, 18.0),
+    "gemini-2.5-pro": (9.0, 2.25, 72.0),
 }
-DEFAULT_PRICING_CNY: tuple[float, float, float] = (2.0, 0.2, 3.0)
+DEFAULT_PRICING_CNY: tuple[float, float, float] = (2.00, 0.04, 8.00)
 
 _EXIT_CODE_RE = re.compile(r"^退出码:\s*(-?\d+)", re.MULTILINE)
 
@@ -45,6 +60,33 @@ class UsageInfo:
         return self.cached_tokens / self.prompt_tokens
 
 
+def is_deepseek_peak_hour(now_dt: datetime | None = None) -> bool:
+    """判断给定时间是否处于 DeepSeek 官方高峰时段（北京时间工作日 9-12 点、14-18 点）。"""
+    dt = now_dt if now_dt is not None else datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt_cst = dt.replace(tzinfo=_CST_TZ)
+    else:
+        dt_cst = dt.astimezone(_CST_TZ)
+    # 周六(5)、周日(6) 全天为空闲时段
+    if dt_cst.weekday() >= 5:
+        return False
+    hour = dt_cst.hour
+    return (9 <= hour < 12) or (14 <= hour < 18)
+
+
+def get_model_pricing_cny(
+    model: str,
+    *,
+    is_peak: bool | None = None,
+    now_dt: datetime | None = None,
+) -> tuple[float, float, float]:
+    """返回指定模型当前时段的 (未命中输入, 缓存命中输入, 输出) 人民币单价。"""
+    if model in MODEL_PEAK_PRICING_CNY:
+        peak = is_deepseek_peak_hour(now_dt) if is_peak is None else is_peak
+        return MODEL_PEAK_PRICING_CNY[model] if peak else MODEL_OFF_PEAK_PRICING_CNY[model]
+    return MODEL_PRICING_CNY.get(model, DEFAULT_PRICING_CNY)
+
+
 def extract_usage(usage_obj) -> UsageInfo | None:
     """从 OpenAI / DeepSeek 响应的 usage 对象中提取结构化 Token 用量。"""
     if usage_obj is None:
@@ -66,12 +108,18 @@ def extract_usage(usage_obj) -> UsageInfo | None:
     )
 
 
-def estimate_cost_cny(model: str, usage: UsageInfo | None) -> float:
-    """按模型单价估算本次 LLM 调用费用（单位：人民币元）。"""
+def estimate_cost_cny(
+    model: str,
+    usage: UsageInfo | None,
+    *,
+    is_peak: bool | None = None,
+    now_dt: datetime | None = None,
+) -> float:
+    """按模型当前峰谷单价估算本次 LLM 调用费用（单位：人民币元）。"""
     if usage is None:
         return 0.0
-    uncached_price, cached_price, output_price = MODEL_PRICING_CNY.get(
-        model, DEFAULT_PRICING_CNY
+    uncached_price, cached_price, output_price = get_model_pricing_cny(
+        model, is_peak=is_peak, now_dt=now_dt
     )
     cost = (
         usage.uncached_prompt_tokens * uncached_price
@@ -118,7 +166,7 @@ def _utc_now_iso() -> str:
 
 
 class RunTracer:
-    """线程安全的单次任务轨迹记录器（支持落盘 JSONL 与内存实时聚合）。"""
+    """线程安全的单次任务轨迹记录器（支持落盘 JSONL、费用实时累加与路由事件追踪）。"""
 
     def __init__(
         self,
@@ -138,6 +186,7 @@ class RunTracer:
         self.trace_path = trace_path
         self._lock = threading.Lock()
         self._start_perf = time.perf_counter()
+        self._pricing_period = "peak" if is_deepseek_peak_hour() else "off_peak"
 
         # 累计指标
         self._main_steps = 0
@@ -147,6 +196,9 @@ class RunTracer:
         self._tool_errors = 0
         self._tool_error_by_type: dict[str, int] = {}
         self._tool_count_by_name: dict[str, int] = {}
+        self._models_used: dict[str, int] = {}
+        self._route_retries = 0
+        self._route_fallbacks = 0
         self._prompt_tokens = 0
         self._cached_tokens = 0
         self._completion_tokens = 0
@@ -169,6 +221,7 @@ class RunTracer:
                 "task_id": self.task_id,
                 "strategy": self.strategy,
                 "model": self.model,
+                "pricing_period": self._pricing_period,
                 "workspace": self.workspace,
             }
         )
@@ -176,6 +229,12 @@ class RunTracer:
     @property
     def summary(self) -> dict | None:
         return self._summary
+
+    @property
+    def current_cost_cny(self) -> float:
+        """线程安全返回当前累计已产生费用（元），供预算硬熔断器实时核对。"""
+        with self._lock:
+            return self._cost_cny
 
     def _write_event(self, payload: dict) -> None:
         event = {"ts": _utc_now_iso(), **payload}
@@ -199,6 +258,7 @@ class RunTracer:
         cost = estimate_cost_cny(model, usage)
         with self._lock:
             self._llm_calls += 1
+            self._models_used[model] = self._models_used.get(model, 0) + 1
             if is_subagent:
                 self._subagent_llm_calls += 1
             else:
@@ -227,6 +287,35 @@ class RunTracer:
                 }
             )
         return cost
+
+    def record_route_event(
+        self,
+        *,
+        event_kind: str,
+        role: str,
+        primary_model: str,
+        actual_model: str,
+        reason: str = "",
+        attempt: int = 1,
+    ) -> None:
+        """记录路由退避重试、主备降级（fallback）或费用熔断事件。"""
+        with self._lock:
+            if event_kind == "retry":
+                self._route_retries += 1
+            elif event_kind == "fallback":
+                self._route_fallbacks += 1
+            self._write_event(
+                {
+                    "type": "route_event",
+                    "run_id": self.run_id,
+                    "event_kind": event_kind,
+                    "role": role,
+                    "primary_model": primary_model,
+                    "actual_model": actual_model,
+                    "attempt": attempt,
+                    "reason": reason[:240],
+                }
+            )
 
     def record_tool_call(
         self,
@@ -301,6 +390,8 @@ class RunTracer:
                 "task_id": self.task_id,
                 "strategy": self.strategy,
                 "model": self.model,
+                "models_used": dict(self._models_used),
+                "pricing_period": self._pricing_period,
                 "status": status,
                 "steps": self._main_steps,
                 "llm_calls": self._llm_calls,
@@ -309,6 +400,8 @@ class RunTracer:
                 "tool_errors": self._tool_errors,
                 "tool_error_by_type": dict(self._tool_error_by_type),
                 "tool_count_by_name": dict(self._tool_count_by_name),
+                "route_retries": self._route_retries,
+                "route_fallbacks": self._route_fallbacks,
                 "truncated_tool_outputs": self._truncated_tool_outputs,
                 "prompt_tokens": self._prompt_tokens,
                 "cached_tokens": self._cached_tokens,
@@ -339,11 +432,17 @@ def format_summary_line(summary: dict) -> str:
     cache_pct = summary.get("cache_hit_rate", 0.0) * 100.0
     sec = summary.get("total_latency_ms", 0.0) / 1000.0
     cost = summary.get("cost_cny", 0.0)
+    period = "峰" if summary.get("pricing_period") == "peak" else "谷"
+    models = summary.get("models_used") or {}
+    model_str = ",".join(f"{k}:{v}" for k, v in models.items()) if models else summary.get("model", "")
+    extra = ""
+    if summary.get("route_fallbacks") or summary.get("route_retries"):
+        extra = f" | retry={summary.get('route_retries', 0)}/fb={summary.get('route_fallbacks', 0)}"
     return (
-        f"[Trace] status={summary.get('status')} | steps={summary.get('steps')} | "
-        f"tools={summary.get('tool_calls')}(err={summary.get('tool_errors')}) | "
+        f"[Trace] status={summary.get('status')} | models=[{model_str}] | steps={summary.get('steps')} | "
+        f"tools={summary.get('tool_calls')}(err={summary.get('tool_errors')}){extra} | "
         f"tokens={summary.get('prompt_tokens')}+{summary.get('completion_tokens')} "
-        f"(cache {cache_pct:.1f}%) | 耗时 {sec:.1f}s | 约 ¥{cost:.4f}"
+        f"(cache {cache_pct:.1f}%) | 耗时 {sec:.1f}s | 约 ¥{cost:.4f}({period})"
     )
 
 

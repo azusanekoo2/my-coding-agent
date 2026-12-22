@@ -13,7 +13,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from agent import MAX_STEPS, MODEL, make_client, run_headless_task
+from agent import MAX_STEPS, MODEL, STRONG_MODEL, make_client, run_headless_task
 from evals.verify_tasks import TASKS_DIR, run_hidden_tests
 
 RUNS_DIR = Path(__file__).resolve().parent / "runs"
@@ -23,6 +23,30 @@ STRATEGIES: dict[str, dict] = {
     "baseline": {
         "desc": "原生默认配置（直接执行）",
         "plan_first": False,
+        "system_prompt_extra": "",
+    },
+    "v4_flash": {
+        "desc": "全程 DeepSeek-V4.1-Flash（快模型直出基线）",
+        "model": "deepseek-flash",
+        "plan_first": False,
+        "step_budget_warning": True,
+        "system_prompt_extra": "",
+    },
+    "v4_routed": {
+        "desc": "V4 分层路由（plan=deepseek-v4-pro 旗舰规划 + execute=deepseek-flash 快执行 + 固定 tools 缓存保活 + 点名禁调）",
+        "model": "deepseek-flash",
+        "plan_model": "deepseek-v4-pro",
+        "plan_first": True,
+        "preserve_plan_cache": True,
+        "explicit_readonly_ban": True,
+        "step_budget_warning": True,
+        "system_prompt_extra": "",
+    },
+    "v4_pro": {
+        "desc": "全程 DeepSeek-V4-Pro 旗舰强推理模型",
+        "model": "deepseek-v4-pro",
+        "plan_first": False,
+        "step_budget_warning": True,
         "system_prompt_extra": "",
     },
     "plan_first": {
@@ -94,6 +118,8 @@ def _classify_failure(passed: bool, status: str, summary: dict, diff_text: str) 
     """结合运行状态、Trace 工具错误与 Diff 给出直观的失败归因分类。"""
     if passed:
         return "passed"
+    if status == "budget_exceeded":
+        return "budget_exceeded"
     if status == "error":
         return "runtime_error"
     if status == "max_steps":
@@ -116,10 +142,13 @@ def run_single_task(
     sandbox_mode: str,
     run_out_dir: Path,
     verbose: bool = False,
+    max_cost_cny: float | None = 0.50,
 ) -> dict:
     meta = json.loads((task_dir / "meta.json").read_text(encoding="utf-8"))
     task_id = meta["id"]
     cfg = STRATEGIES[strategy_name]
+    exec_model = cfg.get("model") or model
+    plan_model = cfg.get("plan_model")
 
     trace_path = run_out_dir / "traces" / f"{task_id}.jsonl"
     diff_path = run_out_dir / "diffs" / f"{task_id}.diff"
@@ -135,7 +164,9 @@ def run_single_task(
             ws,
             meta["prompt"],
             client=client,
-            model=model,
+            model=exec_model,
+            plan_model=plan_model,
+            max_cost_cny=max_cost_cny,
             max_steps=max_steps,
             sandbox_mode=sandbox_mode,
             plan_first=cfg["plan_first"],
@@ -146,6 +177,7 @@ def run_single_task(
             quiet=not verbose,
             step_budget_warning=bool(cfg.get("step_budget_warning", False)),
             preserve_plan_cache=bool(cfg.get("preserve_plan_cache", False)),
+            explicit_readonly_ban=bool(cfg.get("explicit_readonly_ban", False)),
         )
 
         diff_text = _capture_git_diff(ws) if has_git else ""
@@ -306,7 +338,8 @@ def main() -> int:
         help="评测策略（默认 baseline）",
     )
     parser.add_argument("--tasks", default="", help="可选，逗号分隔指定题号，留空跑全部 10 题")
-    parser.add_argument("--model", default=MODEL, help=f"覆盖模型名（默认 {MODEL}）")
+    parser.add_argument("--model", default=MODEL, help=f"覆盖执行模型名（默认 {MODEL}）")
+    parser.add_argument("--max-cost", type=float, default=0.50, help="单题费用硬熔断上限（元，默认 0.50；传 0 不限）")
     parser.add_argument("--max-steps", type=int, default=MAX_STEPS, help=f"每题最大工具步数（默认 {MAX_STEPS}）")
     parser.add_argument(
         "--sandbox",
@@ -355,9 +388,17 @@ def main() -> int:
     run_out_dir.mkdir(parents=True, exist_ok=True)
 
     client = make_client()
+    effective_max_cost = None if args.max_cost <= 0 else args.max_cost
+    cfg_strategy = STRATEGIES[args.strategy]
+    display_model = (
+        f"{cfg_strategy['plan_model']}->{cfg_strategy['model']}"
+        if cfg_strategy.get("plan_model")
+        else (cfg_strategy.get("model") or args.model)
+    )
     print(
-        f"=== Mini SWE-bench 启动 | strategy={args.strategy} | model={args.model} | "
-        f"tasks={len(task_dirs)} | sandbox={args.sandbox} | max_steps={args.max_steps} ==="
+        f"=== Mini SWE-bench 启动 | strategy={args.strategy} | model={display_model} | "
+        f"tasks={len(task_dirs)} | sandbox={args.sandbox} | max_steps={args.max_steps} | "
+        f"max_cost={'不限' if effective_max_cost is None else f'¥{effective_max_cost:.2f}'} ==="
     )
 
     items: list[dict] = []
@@ -372,6 +413,7 @@ def main() -> int:
             sandbox_mode=args.sandbox,
             run_out_dir=run_out_dir,
             verbose=args.verbose,
+            max_cost_cny=effective_max_cost,
         )
         items.append(res)
         flag = "PASS" if res["passed"] else f"FAIL({res['failure_reason']})"
@@ -381,7 +423,7 @@ def main() -> int:
             flush=True,
         )
 
-    agg = aggregate_results(args.strategy, args.model, args.max_steps, args.sandbox, items)
+    agg = aggregate_results(args.strategy, display_model, args.max_steps, args.sandbox, items)
     results_json = run_out_dir / "results.json"
     results_json.write_text(json.dumps(agg, ensure_ascii=False, indent=2), encoding="utf-8")
 

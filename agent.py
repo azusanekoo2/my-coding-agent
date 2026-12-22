@@ -20,6 +20,12 @@ from context import (
     truncate_output,
 )
 from hooks import HookManager
+from llm_router import (
+    BudgetExceededError,
+    DEFAULT_FAST_MODEL,
+    DEFAULT_STRONG_MODEL,
+    ModelRouter,
+)
 from mcp_client import DEFAULT_MCP_CONFIG, MCPManager
 from reviewer import ActionReviewer
 from safety import UndoManager
@@ -37,7 +43,8 @@ from tracer import (
     format_summary_line,
 )
 
-MODEL = os.environ.get("MODEL", "deepseek-chat")
+MODEL = os.environ.get("MODEL", DEFAULT_FAST_MODEL)
+STRONG_MODEL = os.environ.get("STRONG_MODEL", DEFAULT_STRONG_MODEL)
 BASE_URL = os.environ.get("BASE_URL", "https://api.deepseek.com")
 MAX_STEPS = 15
 SUBAGENT_MAX_STEPS = 8
@@ -162,28 +169,62 @@ def _call_model(
     stream: bool,
     stream_header: str = "\n助手> ",
     model: str | None = None,
-) -> tuple[dict, list, UsageInfo | None]:
-    """调用大模型，统一返回 (assistant_msg_dict, tool_calls, UsageInfo)。"""
+    router: ModelRouter | None = None,
+    role: str = "execute",
+    tracer: RunTracer | None = None,
+    quiet: bool = False,
+) -> tuple[dict, list, UsageInfo | None, str]:
+    """调用大模型，统一返回 (assistant_msg_dict, tool_calls, UsageInfo, actual_model)。"""
     active_model = model or MODEL
     if not stream:
-        resp = client.chat.completions.create(
+        if router is not None:
+            resp, actual_model = router.create_completion(
+                role=role,
+                messages=messages,
+                tools=schemas,
+                stream=False,
+                override_model=model,
+                tracer=tracer,
+                quiet=quiet,
+            )
+        else:
+            actual_model = active_model
+            resp = client.chat.completions.create(
+                model=active_model,
+                messages=messages,
+                tools=schemas,
+            )
+        msg = resp.choices[0].message
+        usage = extract_usage(getattr(resp, "usage", None))
+        dumped = msg.model_dump(exclude_none=True)
+        # 兼容思考模型（如 deepseek-v4-pro / reasoner）多轮工具调用的 reasoning_content 透传
+        reasoning = getattr(msg, "reasoning_content", None)
+        if reasoning is not None and "reasoning_content" not in dumped:
+            dumped["reasoning_content"] = reasoning
+        return dumped, list(msg.tool_calls or []), usage, actual_model
+
+    # 流式模式：逐块打印文本，同时按 index 拼接碎片化的 tool_calls 与 reasoning_content
+    if router is not None:
+        chunks, actual_model = router.create_completion(
+            role=role,
+            messages=messages,
+            tools=schemas,
+            stream=True,
+            override_model=model,
+            tracer=tracer,
+            quiet=quiet,
+        )
+    else:
+        actual_model = active_model
+        chunks = client.chat.completions.create(
             model=active_model,
             messages=messages,
             tools=schemas,
+            stream=True,
+            stream_options={"include_usage": True},
         )
-        msg = resp.choices[0].message
-        usage = extract_usage(getattr(resp, "usage", None))
-        return msg.model_dump(exclude_none=True), list(msg.tool_calls or []), usage
-
-    # 流式模式：逐块打印文本，同时按 index 拼接碎片化的 tool_calls
-    chunks = client.chat.completions.create(
-        model=active_model,
-        messages=messages,
-        tools=schemas,
-        stream=True,
-        stream_options={"include_usage": True},
-    )
     content_parts: list[str] = []
+    reasoning_parts: list[str] = []
     tool_buffers: dict[int, dict[str, str]] = {}
     usage: UsageInfo | None = None
     printed_header = False
@@ -195,6 +236,8 @@ def _call_model(
         if not chunk.choices:
             continue
         delta = chunk.choices[0].delta
+        if getattr(delta, "reasoning_content", None):
+            reasoning_parts.append(delta.reasoning_content)
         if getattr(delta, "content", None):
             if not printed_header:
                 print(stream_header, end="", flush=True)
@@ -224,6 +267,8 @@ def _call_model(
         for _, buf in sorted(tool_buffers.items())
     ]
     assistant_msg: dict = {"role": "assistant", "content": full_content}
+    if reasoning_parts:
+        assistant_msg["reasoning_content"] = "".join(reasoning_parts)
     if tool_calls:
         assistant_msg["tool_calls"] = [
             {
@@ -233,7 +278,7 @@ def _call_model(
             }
             for c in tool_calls
         ]
-    return assistant_msg, tool_calls, usage
+    return assistant_msg, tool_calls, usage, actual_model
 
 
 def run_subagent(
@@ -245,6 +290,7 @@ def run_subagent(
     *,
     tracer: RunTracer | None = None,
     model: str | None = None,
+    router: ModelRouter | None = None,
     quiet: bool = False,
 ) -> str:
     """用全新的独立上下文运行一个只读子 Agent（物理禁止写入与嵌套 delegate）。"""
@@ -267,7 +313,9 @@ def run_subagent(
         stream=False,
         loaded_notes=set(),
         tracer=tracer,
-        model=model,
+        model=None if router is not None else model,
+        router=router,
+        role="subagent",
         is_subagent=True,
         quiet=quiet,
     )
@@ -292,6 +340,7 @@ def _execute_tool_calls(
     step: int = 0,
     tracer: RunTracer | None = None,
     model: str | None = None,
+    router: ModelRouter | None = None,
     is_subagent: bool = False,
     phase: str = "execute",
     quiet: bool = False,
@@ -380,6 +429,7 @@ def _execute_tool_calls(
                         idx,
                         tracer=tracer,
                         model=model,
+                        router=router,
                         quiet=quiet,
                     ),
                 )
@@ -408,7 +458,7 @@ def _execute_tool_calls(
         call_id, task, raw_args = delegate_jobs[0]
         t0_del = time.perf_counter()
         res = run_subagent(
-            client, workspace, undo, task, 1, tracer=tracer, model=model, quiet=quiet
+            client, workspace, undo, task, 1, tracer=tracer, model=model, router=router, quiet=quiet
         )
         results[call_id] = res
         if tracer is not None:
@@ -505,6 +555,8 @@ def run_turn(
     *,
     tracer: RunTracer | None = None,
     model: str | None = None,
+    router: ModelRouter | None = None,
+    role: str | None = None,
     is_subagent: bool = False,
     phase: str = "execute",
     quiet: bool = False,
@@ -512,7 +564,8 @@ def run_turn(
     preserve_tool_schemas: bool = False,
 ) -> str:
     """执行一轮任务；主 Agent 与只读子 Agent 共享同一套核心循环。"""
-    active_model = model or MODEL
+    active_model = model or (router.fast_model if router is not None else MODEL)
+    effective_role = role or ("subagent" if is_subagent else phase)
     if track_undo:
         undo.begin_turn()
     if token_state is None:
@@ -524,6 +577,9 @@ def run_turn(
     schemas = get_schemas(schema_filter, extra_schemas=extra_schemas)
     try:
         for step in range(1, max_steps + 1):
+            if router is not None:
+                router.check_budget(tracer)
+
             if token_state["prompt_tokens"] >= PRUNE_TOKEN_THRESHOLD:
                 pruned = prune_old_tool_results(messages)
                 if pruned:
@@ -535,8 +591,9 @@ def run_turn(
                     if not quiet:
                         print(f"{log_prefix}[上下文] 已清理 {pruned} 条较早的工具输出")
                 elif token_state["prompt_tokens"] >= COMPACT_TOKEN_THRESHOLD:
+                    compact_model = router.fast_model if router is not None else active_model
                     compacted_msgs, did_compact = compact_messages(
-                        client, active_model, messages, keep_recent_turns=2
+                        client, compact_model, messages, keep_recent_turns=2
                     )
                     if did_compact:
                         messages[:] = compacted_msgs
@@ -549,13 +606,17 @@ def run_turn(
                             print(f"{log_prefix}[上下文] 旧工具输出已清无可清，已自动摘要压缩较早对话")
 
             t0_llm = time.perf_counter()
-            assistant_msg, tool_calls, usage = _call_model(
+            assistant_msg, tool_calls, usage, actual_model = _call_model(
                 client,
                 messages,
                 schemas,
                 stream=stream,
                 stream_header=stream_header,
-                model=active_model,
+                model=model,
+                router=router,
+                role=effective_role,
+                tracer=tracer,
+                quiet=quiet,
             )
             llm_ms = (time.perf_counter() - t0_llm) * 1000.0
             tc_names = [c.function.name for c in tool_calls]
@@ -563,7 +624,7 @@ def run_turn(
             if tracer is not None:
                 step_cost = tracer.record_llm_call(
                     step=step,
-                    model=active_model,
+                    model=actual_model,
                     latency_ms=llm_ms,
                     usage=usage,
                     tool_call_names=tc_names,
@@ -571,7 +632,7 @@ def run_turn(
                     phase=phase,
                 )
             else:
-                step_cost = estimate_cost_cny(active_model, usage)
+                step_cost = estimate_cost_cny(actual_model, usage)
 
             if usage is not None:
                 token_state["prompt_tokens"] = usage.prompt_tokens
@@ -582,7 +643,7 @@ def run_turn(
                         else ""
                     )
                     print(
-                        f"{log_prefix}[Token] prompt={usage.prompt_tokens}{cache_part}, "
+                        f"{log_prefix}[Token:{actual_model}] prompt={usage.prompt_tokens}{cache_part}, "
                         f"completion={usage.completion_tokens}, 约 ¥{step_cost:.4f}"
                     )
 
@@ -591,6 +652,9 @@ def run_turn(
             if not tool_calls:
                 token_state["hit_max_steps"] = 0
                 return assistant_msg.get("content") or ""
+
+            if router is not None:
+                router.check_budget(tracer)
 
             results = _execute_tool_calls(
                 tool_calls,
@@ -606,7 +670,8 @@ def run_turn(
                 sandbox=sandbox,
                 step=step,
                 tracer=tracer,
-                model=active_model,
+                model=model,
+                router=router,
                 is_subagent=is_subagent,
                 phase=phase,
                 quiet=quiet,
@@ -641,6 +706,10 @@ def run_headless_task(
     *,
     client: OpenAI | None = None,
     model: str | None = None,
+    plan_model: str | None = None,
+    fallback_model: str | None = None,
+    router: ModelRouter | None = None,
+    max_cost_cny: float | None = None,
     max_steps: int = MAX_STEPS,
     sandbox_mode: str = "off",
     plan_first: bool = False,
@@ -652,11 +721,22 @@ def run_headless_task(
     quiet: bool = True,
     step_budget_warning: bool = False,
     preserve_plan_cache: bool = False,
+    explicit_readonly_ban: bool = False,
 ) -> dict:
     """非交互单次任务入口（专供 Benchmark 自动化考场与 --prompt CLI 使用）。"""
     ws = workspace.resolve()
     active_model = model or MODEL
     active_client = client if client is not None else make_client()
+    active_router = router
+    if active_router is None and (plan_model is not None or fallback_model is not None or max_cost_cny is not None):
+        active_router = ModelRouter.from_config_file(
+            default_client=active_client,
+            fast_model=active_model,
+            strong_model=plan_model or STRONG_MODEL,
+            fallback_model=fallback_model,
+            max_cost_cny=max_cost_cny,
+        )
+
     undo = UndoManager()
     sandbox = CommandSandbox(sandbox_mode)
     reviewer = AutoApproveReviewer()
@@ -681,8 +761,14 @@ def run_headless_task(
 
     try:
         if plan_first:
+            ban_note = (
+                "本阶段仅允许调用只读工具（list_dir / read_file / search_text / git_status / git_diff / load_skill），"
+                "严禁调用 write_file / edit_file / run_command / delegate。"
+                if explicit_readonly_ban
+                else "请先使用只读工具调研工作区代码，不要修改任何文件。"
+            )
             plan_prompt = (
-                "【只读计划模式】请先使用只读工具调研工作区代码，不要修改任何文件。"
+                f"【只读计划模式】{ban_note}"
                 "针对以下任务输出简洁清晰的修改计划（涉及文件、根因、改动点、验证命令）：\n"
                 f"{prompt}"
             )
@@ -698,7 +784,9 @@ def run_headless_task(
                 stream=False,
                 loaded_notes=loaded_notes,
                 tracer=tracer,
-                model=active_model,
+                model=None if active_router is not None else (plan_model or active_model),
+                router=active_router,
+                role="plan",
                 phase="plan",
                 quiet=quiet,
                 preserve_tool_schemas=preserve_plan_cache,
@@ -725,13 +813,18 @@ def run_headless_task(
             loaded_notes=loaded_notes,
             sandbox=sandbox,
             tracer=tracer,
-            model=active_model,
+            model=None if active_router is not None else active_model,
+            router=active_router,
+            role="execute",
             phase="execute",
             quiet=quiet,
             step_budget_warning=step_budget_warning,
         )
         if token_state.get("hit_max_steps"):
             status = "max_steps"
+    except BudgetExceededError as exc:
+        status = "budget_exceeded"
+        error_msg = str(exc)
     except Exception as exc:
         status = "error"
         error_msg = f"{type(exc).__name__}: {exc}"
@@ -777,7 +870,10 @@ def main() -> None:
     parser.add_argument("--prompt", help="非交互模式：直接执行单次任务并退出")
     parser.add_argument("--yes", action="store_true", help="配合 --prompt 自动放行写入与普通命令（仍保留高危硬拦截）")
     parser.add_argument("--plan-first", action="store_true", help="配合 --prompt 先只读调研规划再修改")
-    parser.add_argument("--model", default=MODEL, help=f"覆盖模型名（默认 {MODEL}）")
+    parser.add_argument("--model", default=MODEL, help=f"常规执行快模型（默认 {MODEL}）")
+    parser.add_argument("--plan-model", default=STRONG_MODEL, help=f"规划阶段强模型（默认 {STRONG_MODEL}）")
+    parser.add_argument("--fallback-model", default=None, help="主模型失败时的备选降级模型（可选）")
+    parser.add_argument("--max-cost", type=float, default=None, help="单次任务费用硬熔断上限（人民币元，默认不限）")
     parser.add_argument("--max-steps", type=int, default=MAX_STEPS, help=f"单轮最大工具步数（默认 {MAX_STEPS}）")
     parser.add_argument(
         "--trace",
@@ -805,9 +901,14 @@ def main() -> None:
             workspace,
             args.prompt,
             model=args.model,
+            plan_model=args.plan_model,
+            fallback_model=args.fallback_model,
+            max_cost_cny=args.max_cost,
             max_steps=args.max_steps,
             sandbox_mode=args.sandbox,
             plan_first=args.plan_first,
+            preserve_plan_cache=True,
+            explicit_readonly_ban=True,
             trace_path=trace_path,
             quiet=False,
         )
@@ -823,6 +924,13 @@ def main() -> None:
         return
 
     client = make_client()
+    router = ModelRouter.from_config_file(
+        default_client=client,
+        fast_model=args.model,
+        strong_model=args.plan_model,
+        fallback_model=args.fallback_model,
+        max_cost_cny=args.max_cost,
+    )
     undo = UndoManager()
     mcp = MCPManager()
     hooks = HookManager(workspace)
@@ -832,7 +940,7 @@ def main() -> None:
     )
     tracer = (
         RunTracer(model=args.model, workspace=workspace, trace_path=trace_path)
-        if trace_path is not None
+        if (trace_path is not None or args.max_cost is not None)
         else None
     )
     token_state = {"prompt_tokens": 0}
@@ -916,17 +1024,22 @@ def main() -> None:
                     continue
                 print("[模式] 进入只读计划模式（仅开放只读工具）")
                 prompt = (
-                    f"【只读计划模式】请先使用只读工具调研工作区代码，不要修改任何文件。"
+                    "【只读计划模式】本阶段仅允许调用只读工具（list_dir / read_file / search_text / git_status / git_diff / load_skill），"
+                    "严禁调用 write_file / edit_file / run_command / delegate。"
                     f"针对以下需求输出清晰的修改计划（涉及文件、修改点、验证方式）：\n{goal}"
                 )
                 messages.append({"role": "user", "content": prompt})
-                run_turn(
-                    client, messages, workspace, undo,
-                    allowed_tools=READ_ONLY_TOOLS, token_state=token_state, mcp=mcp,
-                    stream=True, stream_header="\n计划>\n", loaded_notes=loaded_notes,
-                    tracer=tracer, model=args.model, phase="plan",
-                    preserve_tool_schemas=True,
-                )
+                try:
+                    run_turn(
+                        client, messages, workspace, undo,
+                        allowed_tools=READ_ONLY_TOOLS, token_state=token_state, mcp=mcp,
+                        stream=True, stream_header="\n计划>\n", loaded_notes=loaded_notes,
+                        tracer=tracer, router=router, role="plan", phase="plan",
+                        preserve_tool_schemas=True,
+                    )
+                except BudgetExceededError as exc:
+                    print(f"\n系统> {exc}\n")
+                    continue
                 if args.session_name:
                     save_session(args.session_name, messages)
                 print("系统> 如认可上述计划，直接回复“按计划执行”即可开始修改。\n")
@@ -935,13 +1048,17 @@ def main() -> None:
             # 由主程序直接记录用户终端原始输入，主模型无法篡改
             reviewer.begin_turn(user_input)
             messages.append({"role": "user", "content": user_input})
-            run_turn(
-                client, messages, workspace, undo,
-                max_steps=args.max_steps,
-                token_state=token_state, mcp=mcp, stream=True,
-                reviewer=reviewer, loaded_notes=loaded_notes, hooks=hooks, sandbox=sandbox,
-                tracer=tracer, model=args.model,
-            )
+            try:
+                run_turn(
+                    client, messages, workspace, undo,
+                    max_steps=args.max_steps,
+                    token_state=token_state, mcp=mcp, stream=True,
+                    reviewer=reviewer, loaded_notes=loaded_notes, hooks=hooks, sandbox=sandbox,
+                    tracer=tracer, router=router, role="execute",
+                )
+            except BudgetExceededError as exc:
+                print(f"\n系统> {exc}\n")
+                continue
             if args.session_name:
                 save_session(args.session_name, messages)
     finally:
